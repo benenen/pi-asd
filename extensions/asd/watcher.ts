@@ -13,7 +13,18 @@ import { detectDialog } from "./dialog.ts";
 
 export interface WatcherDeps {
   asd: Asd;
-  notify: (text: string) => void;
+  /**
+   * 推送一条通知。第二个参数是这条通知说的是哪个 session。
+   *
+   * **每条通知都必须带上它**，一条都不能漏。watcher 的推送是「自主回合」——
+   * 它不是任何人发的消息的回复，所以外部通道（pi-feishu 那种）拿不到「该发回
+   * 哪个对话」的线索，只能退回默认收件方。实测症状：群里 @ 派的活，结果掉进了
+   * 私聊。session 名是外部通道回查「当初是谁派的这个活」的唯一钥匙 ——
+   * 漏掉的那一条，就是掉进默认收件方的那一条。
+   *
+   * 这一层只报事实，不认识 chatId 之类的概念：怎么用是接线层的事。
+   */
+  notify: (text: string, session?: string) => void;
   /** 这个 session 是否允许用 asd_nav 发送按键；台账外 watcher 必须返回 false。 */
   canNavigate?: (session: string) => boolean;
   /** 传给 `asd follow --timeout` 的时长串，例如 "30m"。 */
@@ -176,13 +187,13 @@ export class WatcherPool {
         this.#early.delete(session);
         this.#finish(session, ctrl);
         this.#deps.onGone?.(session);
-        this.#notify(`[pi-asd] agent "${session}" 的 session 已结束。`);
+        this.#notify(session, `[pi-asd] agent "${session}" 的 session 已结束。`);
         return;
       }
       if (outcome.kind === "timeout") {
         this.#early.delete(session);
         this.#finish(session, ctrl);
-        this.#notify(
+        this.#notify(session, 
           `[pi-asd] agent "${session}" 的 watcher 等了 ${this.#deps.timeout} 还没等到它停下，它仍在跑。` +
             `要继续盯就再调一次 asd_follow("${session}") 挂后台监视。`,
         );
@@ -236,7 +247,7 @@ export class WatcherPool {
         this.#quiet.delete(session);
         this.#early.delete(session);
         this.#finish(session, ctrl);
-        this.#notify(
+        this.#notify(session, 
           `[pi-asd] agent "${session}" 连续 ${MAX_QUIET_REARMS} 轮复核仍有活动，` +
             `未确认停下，也没有读取最终结果。要继续盯就再调一次 asd_follow("${session}") 挂后台监视。`,
         );
@@ -291,7 +302,7 @@ export class WatcherPool {
               `重新挂后台监视。`
             : `用 asd_nav("${session}", [...]) 按键作答；` +
               `作答之后 watcher 会自动重挂，不用重新 spawn。`;
-        this.#notify(
+        this.#notify(session, 
           `[pi-asd] ⚠️ agent "${session}" 需要用户决策（已等待 ${took}）。\n` +
             `${dialog.summary}\n` +
             `${action}\n` +
@@ -299,7 +310,7 @@ export class WatcherPool {
         );
         return;
       }
-      this.#notify(
+      this.#notify(session, 
         `[pi-asd] agent "${session}" 已停下（历时 ${took}）。\n` +
           `--- 最后一屏 ---\n${finalScreen ?? "(session 已消失)"}`,
       );
@@ -307,7 +318,7 @@ export class WatcherPool {
       if (ctrl.signal.aborted) return;
       this.#early.delete(session);
       this.#finish(session, ctrl);
-      this.#notify(
+      this.#notify(session, 
         `[pi-asd] agent "${session}" 的 watcher 出错：${e instanceof Error ? e.message : String(e)}`,
       );
     }
@@ -356,9 +367,9 @@ export class WatcherPool {
    * 实现不是这一层能保证的。一个后台 watcher 的通知失败，不该变成未处理的
    * promise rejection 拖垮整个宿主进程 —— 吞掉，让其它 watcher 照常工作。
    */
-  #notify(text: string): void {
+  #notify(session: string, text: string): void {
     try {
-      this.#deps.notify(text);
+      this.#deps.notify(text, session);
     } catch {
       // 有意吞掉：通知失败只是丢了这一条消息，不该扩散成进程级故障。
     }

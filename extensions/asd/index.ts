@@ -148,9 +148,23 @@ export default function (pi: ExtensionAPI): void {
   // _bindExtensionCore）也确实是同步 void：内部 sendCustomMessage() 的 promise
   // 已经在 pi 自己那层用 .catch() 接住并转成 runner.emitError，不会向外抛出未
   // 处理 rejection。所以这里不需要、也没有额外的 .catch()。
-  const notify = (text: string): void => {
+  //
+  // `details.session` 是给外部通道（pi-feishu 那种）用的路由钥匙，不是给模型看的。
+  // 这条推送是**自主回合**：boss 闲着时它直接 `_runAgentPrompt`，根本不发
+  // `before_agent_start`，所以 pi-feishu 那套"按 prompt 原文认领触发这轮的消息"
+  // 完全没有钥匙可用，只能退回默认收件方 —— 实测症状是群里 @ 派的活、结果掉进私聊。
+  // 带上 session 名，对面就能按「当初是哪个对话派的这个 session」把结果发回去。
+  //
+  // 放 details 而不是拼进正文：正文是给模型读的，措辞随时会改；details 是结构化
+  // 字段，跟着 CustomMessageEntry 一起走，解析方不用去匹配一句中文。
+  const notify = (text: string, session?: string): void => {
     pi.sendMessage(
-      { customType: "pi-asd-agent", content: text, display: true },
+      {
+        customType: "pi-asd-agent",
+        content: text,
+        display: true,
+        details: session === undefined ? undefined : { session },
+      },
       // followUp：不打断 boss 手头正在执行的工具调用，等这一轮做完再送。
       // triggerTurn：boss 已经闲坐着时也要把它唤醒。
       { deliverAs: "followUp", triggerTurn: true },

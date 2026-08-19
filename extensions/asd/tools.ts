@@ -17,7 +17,7 @@ export {
   ECHO_POLL_MS,
   ECHO_STABLE_MS,
   ECHO_TIMEOUT_MS,
-  SUBMIT_STABLE_MS,
+  SUBMIT_TIMEOUT_MS,
 } from "./delivery-contract.ts";
 export { screenHasText } from "./delivery-screen.ts";
 
@@ -802,10 +802,16 @@ export function createTools(deps: ToolDeps): Tools {
           registry.remove(session);
           watchers.stop(session);
         }
-        if (sent.retainControl === true && sent.gone !== true) {
+        if (sent.phase === "submit" && sent.gone !== true) {
           // 正文已经送过，哪怕无法确认 Enter 是否生效，这个 session 也已经被我们
           // 修改过。以前只在 delivery 成功后登记，失败时就留下带正文的 composer，
           // steer/nav 又因台账为空拒绝输入，形成只能绕过工具直写 PTY 的死锁。
+          //
+          // 判据是 phase 而不是屏幕证据：`submit` 的定义就是 sendText 拿到了 ACK，
+          // 而 ACK 之后正文是否落进 PTY 无法证伪。要求先看见回显才登记会漏掉
+          // 「正文确实进了 composer、但证据链拿不到」那一类 —— 长任务顶出 composer
+          // 可视区时它是必然发生的，实测踩到过一次完整死锁。登记不等于宣称已派出：
+          // 工具照样返回错误，也照样不给 pendingComposer 提示。
           registry.add(
             known === undefined
               ? {
@@ -985,9 +991,11 @@ export function createTools(deps: ToolDeps): Tools {
           }
           const sent = await deliver(session, p.task);
           if (!sent.ok) {
-            if (sent.retainControl === true && sent.gone !== true) {
+            if (sent.phase === "submit" && sent.gone !== true) {
               // 这是自己刚 new 出来的 session；正文可能已经在 composer 里时必须
               // 留下 kill/nav 权限，不能因为未确认提交就把它变成无人管理的孤儿。
+              // 同上：判据是「sendText 拿到了 ACK」，不是「看见了回显」——
+              // `canKill` 第一句就要求台账里有记录，漏登记直接关不掉。
               registry.add({
                 session,
                 task: p.task,

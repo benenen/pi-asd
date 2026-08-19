@@ -1691,8 +1691,12 @@ test("screenHasText 空文本不算命中 —— 免得空串到处 includes 成
  * 核心回归：asd 已 ACK、但文本没出现在屏幕上时必须**如实报不确定**，而且
  * **绝不能按回车**。ACK 只证明 daemon 排过队，不能据此断言任务一定没进去；
  * 所以这属于 submit 未知态，不能自动改派。
+ *
+ * 同样因为「不能断言正文没进去」，这个 session 必须留在台账里：正文可能已经
+ * 躺在 composer 中，留在台账外会让 steer/nav 一起拒绝，而残留又挡住下一次
+ * spawn —— 那是只能绕过工具直写 PTY 的死锁（实测踩到过，见不变量 6）。
  */
-test("回归：ACK 后文本没出现在屏幕上 → submit 报错、不记台账、不按回车", async () => {
+test("回归：ACK 后文本没出现在屏幕上 → submit 报错、不按回车，但保留输入控制权", async () => {
   const h = harness({
     live: [info("mem", { command: "claude", idle_ms: 60_000 })],
     cards: [card("mem", "/w/mem")],
@@ -1705,11 +1709,20 @@ test("回归：ACK 后文本没出现在屏幕上 → submit 报错、不记台�
   assert.equal(r.details?.phase, "submit", "ACK 后没回显仍不能证明正文没进 PTY");
   assert.match(r.text, /任务未投递成功/);
   assert.match(r.text, /没有出现在/);
-  assert.equal(h.registry.size, 0, "没投进去就不能记台账 —— 记了就等于宣称已派出");
   assert.equal(enterKeys(h).length, 0, "校验没过就绝不能按回车");
+  assert.equal(
+    h.registry.get("mem")?.createdByUs,
+    false,
+    "指名的外部 session 要保留 nav 权，但绝不能因此变成可 kill",
+  );
+  assert.equal(h.watchers.isWatching("mem"), true);
+
+  const navigated = await h.tools.nav({ session: "mem", keys: ["Enter"] });
+  assert.equal(navigated.isError, undefined, navigated.text);
+  h.watchers.stopAll();
 });
 
-test("ACK 后正文从未回显却出现无关对话框时不授予外部 session 控制权", async () => {
+test("ACK 后正文从未回显却出现无关对话框时保留 nav 权，但不给 kill 权", async () => {
   const h = harness({
     live: [info("mem", { command: "codex", idle_ms: 60_000 })],
     cards: [card("mem", "/w/mem")],
@@ -1721,9 +1734,15 @@ test("ACK 后正文从未回显却出现无关对话框时不授予外部 sessio
 
   assert.equal(r.isError, true);
   assert.equal(r.details?.phase, "submit");
-  assert.equal(h.registry.size, 0, "没有正文屏幕证据时不能把外部 session 纳入台账");
-  assert.equal(h.watchers.isWatching("mem"), false, "不能为无关对话框启动 watcher");
   assert.equal(enterKeys(h).length, 0, "无关对话框上绝不能发送 Enter");
+  assert.equal(
+    h.registry.get("mem")?.createdByUs,
+    false,
+    "对话框挡住的外部 session 更需要 nav 权：只有它能把这个框过掉",
+  );
+  const killed = await h.tools.kill({ session: "mem" });
+  assert.equal(killed.isError, true, "纳入台账不等于变成自己创建的");
+  h.watchers.stopAll();
 });
 
 test("发送前已有模态框属于 text 失败，正文和 Enter 都不能发送", async () => {
@@ -1739,363 +1758,6 @@ test("发送前已有模态框属于 text 失败，正文和 Enter 都不能发�
   assert.equal(deliveries(h).length, 0);
   assert.equal(enterKeys(h).length, 0);
 });
-
-test("composer 已有旧草稿时新任务被追加也不能按 Enter", async () => {
-  const head = "任务正文里的提示符不能冒充真正输入框".repeat(2);
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› OLD-DRAFT:",
-  });
-
-  const r = await h.tools.spawn({ task: `${head}\n› ${head}`, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text", "发送前已确认旧草稿存在，任务正文根本不应写入");
-  assert.equal(deliveries(h).length, 0, "不能先追加正文再判断 composer 是否干净");
-  assert.equal(enterKeys(h).length, 0, "否则会把用户旧草稿和新任务拼在一起提交");
-});
-
-test("多行旧草稿末行恰好是空提示符时不能冒充新 composer", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "> OLD-DRAFT\n> ",
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "连续的上一行仍是草稿内容，不能发送正文");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-for (const marker of ["›", "❯"]) {
-  test(`多行旧草稿末行是空 ${marker} 时同样不能冒充新 composer`, async () => {
-    const h = harness({
-      live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-      cards: [card("mem", "/w/mem")],
-      screenPrefix: `${marker} OLD-DRAFT\n  ${marker} `,
-    });
-
-    const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-    assert.equal(r.isError, true);
-    assert.equal(r.details?.phase, "text");
-    assert.equal(deliveries(h).length, 0, "prompt 字形不能作为跳过旧草稿检查的特权");
-    assert.equal(enterKeys(h).length, 0);
-  });
-}
-
-test("多行旧草稿以普通续行和空光标行结尾时也不能发送正文", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› OLD-DRAFT\ncontinued draft\n",
-  });
-
-  const r = await h.tools.spawn({ task: "> 执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "空 continuation 上方仍属于同一个旧 composer");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("多行旧草稿内部有空行时不能把末尾空光标误认成新 composer", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› OLD-DRAFT first paragraph\n\ncontinued draft\n",
-  });
-
-  const r = await h.tools.spawn({ task: "> 执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "草稿内部空行不是 composer 生命周期边界，正文都不能追加");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("多行旧草稿内部有纯边框 continuation 时也不能发送正文", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› OLD-DRAFT first paragraph\n│\ncontinued draft\n",
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "纯边框行也可能是草稿内容，不能当作可靠分隔");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("composer 里只有 Markdown 引用符也不是空输入", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› >",
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "文本指纹会忽略 >，但 composer 判空绝不能忽略用户输入");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("无提示符输入行已有旧草稿时 shell fallback 也不能按 Enter", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "OLD-DRAFT:",
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0, "plain fallback 只能从空输入行开始，不能提交旧草稿");
-});
-
-test("无提示符多行旧草稿以空 continuation 结尾时正文也不能写入", async () => {
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "OLD-DRAFT first line\ncontinued draft\n",
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "空光标行不足以证明 pi 的无 prompt 输入框为空");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi 横线框内已有多行旧草稿时，即使光标行为空也不能写入", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\nOLD-DRAFT first line\ncontinued draft\n\n${frame}\nstatus`,
-      cursor: { row: 4, col: 0 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "必须检查上下框之间的整个输入区，不能只看 cursor 行");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("Codex 光标右侧还有旧草稿时不能把 placeholder 规则用于可编辑正文", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: "› OLD-DRAFT\n\n  gpt-5.6-sol · Context 0% used",
-      cursor: { row: 0, col: 2 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "光标左边虽为空，右边旧草稿仍属于同一输入框");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("Codex 光标下方还有多行旧草稿时发送前必须检查整个 composer", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: "› \n  OLD-DRAFT below cursor\n\n  tab to queue message            100% context left",
-      cursor: { row: 0, col: 2 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "cursor 之后的 continuation 也可能是未提交草稿");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("Codex 草稿里的 footer 文案不能截断 composer 并藏掉后续旧内容", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen:
-        "› \n\n  tab to queue message\n  OLD-DRAFT below fake footer\n\n  gpt-5.6-sol · Context 0% used",
-      cursor: { row: 0, col: 2 },
-      cols: 181,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "只有屏幕底部真实 footer 能界定 composer 下边界");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi 框内用户输入的横线不能冒充上框并藏掉旧草稿", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\nOLD-DRAFT\n--------------------\n\n${frame}\nstatus`,
-      cursor: { row: 4, col: 0 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "ASCII 正文横线不能缩短输入区的上边界");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi 框内出现第二条全宽横线时边界有歧义，保守拒绝投递", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\nOLD-DRAFT\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 4, col: 0 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "多个候选上框无法可靠定位 composer，不能猜最近一条");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi 光标下方还有旧草稿时发送前必须检查上下框之间全部内容", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\nOLD-DRAFT below cursor\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi 发送前 composer 已裁顶时，即使可见行为空也不能追加正文", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      // 上框已明确说还藏着 2 行旧草稿；可见空行不能冒充空 composer。
-      screen: `HISTORY\n${"─── ↑ 2 more ".padEnd(80, "─")}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "不能追加到隐藏草稿", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0, "判空时已知道有隐藏行，连正文都不能写");
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("pi proof 只画在光标右侧时不能冒充已经进入 composer", async () => {
-  const frame = "─".repeat(80);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-    snapshotAfterText: (sentText) => ({
-      screen: `HISTORY\n${frame}\n${sentText.replaceAll("\n", " ")}\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    }),
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1);
-  assert.equal(enterKeys(h).length, 0, "proof 必须位于真实光标之前，右侧预览不能授权 Enter");
-});
-
-test("中文双宽字符不能让 JS slice 越过光标并吞进右侧 proof", async () => {
-  const frame = "─".repeat(300);
-  const task = "中文任务".repeat(30);
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 300,
-    },
-    snapshotAfterText: (sentText) => ({
-      screen: `HISTORY\n${frame}\n${sentText.replaceAll("\n", " ")}\n${frame}\nstatus`,
-      cursor: { row: 2, col: [...task].length * 2 },
-      cols: 300,
-    }),
-  });
-
-  const r = await h.tools.spawn({ task, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(enterKeys(h).length, 0, "光标还在 proof 左侧，不能因 CJK cell 宽度误判");
-});
-
-for (const [label, grapheme] of [
-  ["国旗", "🇨🇳"],
-  ["keycap", "1️⃣"],
-] as const) {
-  test(`${label} emoji 的双列宽度不能让光标右侧 proof 被误收`, async () => {
-    const frame = "─".repeat(300);
-    const beforeCursor = grapheme.repeat(100);
-    const h = harness({
-      live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-      cards: [card("mem", "/w/mem")],
-      snapshotBeforeText: {
-        screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-        cursor: { row: 2, col: 0 },
-        cols: 300,
-      },
-      snapshotAfterText: (sentText) => ({
-        screen: `HISTORY\n${frame}\n${beforeCursor} ${sentText.replaceAll("\n", " ")}\n${frame}\nstatus`,
-        cursor: { row: 2, col: 200 },
-        cols: 300,
-      }),
-    });
-
-    const r = await h.tools.spawn({ task: "任务", session: "mem", watch: false });
-    assert.equal(r.isError, true);
-    assert.equal(r.details?.phase, "submit");
-    assert.equal(enterKeys(h).length, 0, `${label} 应按 2 cells 计算，proof 仍在 cursor 右侧`);
-  });
-}
 
 test("已登记 session 发送前卡在模态框时保留台账和 watcher", async () => {
   const h = harness({
@@ -2136,90 +1798,6 @@ test("回归：投递成功时照常记台账、挂 watcher", async () => {
   h.watchers.stopAll();
 });
 
-for (const placeholder of [
-  "Use /skills to list available skills",
-  "Write tests for @filename",
-  "Implement {feature}",
-]) {
-  test(`Codex 动态 faint placeholder「${placeholder}」不按旧草稿处理`, async () => {
-    const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-    const cursor = { row: 1, col: 2 };
-    const h = harness({
-      live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-      cards: [card("mem", "/w/mem")],
-      snapshotBeforeText: {
-        screen,
-        cursor,
-        cols: 181,
-      },
-      styledSnapshotBeforeText: {
-        screen,
-        cursor,
-        cols: 181,
-        faintRanges: [{ row: 1, startCol: 2, endCol: 2 + placeholder.length }],
-      },
-      snapshotAfterText: (sentText) => {
-        const rendered = sentText.replaceAll("\n", "\n  ");
-        const lines = rendered.split("\n");
-        return {
-          screen: `HISTORY\n› ${rendered}\n\n  gpt-5.6-sol · Context 0% used`,
-          cursor: { row: lines.length, col: 2 + lines.at(-1)!.length },
-          cols: 181,
-        };
-      },
-    });
-
-    const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-    assert.equal(r.isError, undefined, r.text);
-    assert.equal(styledPeeks(h).length, 1, "未知文案必须靠终端样式识别，不能靠固定列表");
-    assert.equal(deliveries(h).length, 1);
-    assert.equal(enterKeys(h).length, 1);
-  });
-}
-
-test("与动态 placeholder 字面相同的普通样式旧草稿仍拒绝投递", async () => {
-  const placeholder = "Use /skills to list available skills";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const cursor = { row: 1, col: 2 };
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor, cols: 181 },
-    styledSnapshotBeforeText: { screen, cursor, cols: 181, faintRanges: [] },
-  });
-
-  const r = await h.tools.spawn({ task: "不能覆盖旧草稿", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(styledPeeks(h).length, 1);
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("placeholder 只有部分字符是 faint 时不能当空输入框", async () => {
-  const placeholder = "Use skills safely";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const cursor = { row: 1, col: 2 };
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor, cols: 181 },
-    styledSnapshotBeforeText: {
-      screen,
-      cursor,
-      cols: 181,
-      faintRanges: [{ row: 1, startCol: 2, endCol: 5 }],
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "不能覆盖混合样式草稿", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
 test("中文动态 placeholder 按终端 cell 范围识别", async () => {
   const placeholder = "解释这个代码库";
   const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
@@ -2250,96 +1828,6 @@ test("中文动态 placeholder 按终端 cell 范围识别", async () => {
   assert.equal(r.isError, undefined, r.text);
   assert.equal(deliveries(h).length, 1);
   assert.equal(enterKeys(h).length, 1);
-});
-
-test("styled peek 与发送前纯文本快照不一致时失败闭合", async () => {
-  const placeholder = "Implement {feature}";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const cursor = { row: 1, col: 2 };
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor, cols: 181 },
-    styledSnapshotBeforeText: {
-      screen: screen.replace(placeholder, "REAL-DRAFT"),
-      cursor,
-      cols: 181,
-      faintRanges: [{ row: 1, startCol: 2, endCol: 12 }],
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "不能追着变化写", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("样式复核时出现模态框绝不发送正文或任何按键", async () => {
-  const placeholder = "Implement {feature}";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor: { row: 1, col: 2 }, cols: 181 },
-    styledSnapshotBeforeText: {
-      screen: "❯ 1. Allow this action\n  2. Cancel\n Enter to confirm · Esc to cancel",
-      cursor: { row: 0, col: 0 },
-      cols: 181,
-      faintRanges: [],
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "不能确认模态框", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.match(r.text, /对话框/);
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("畸形样式范围作为 text 阶段失败处理，不发送正文或按键", async () => {
-  const placeholder = "Implement {feature}";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const cursor = { row: 1, col: 2 };
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor, cols: 181 },
-    styledSnapshotBeforeText: {
-      screen,
-      cursor,
-      cols: 181,
-      faintRanges: [{ row: 1, startCol: 2, endCol: 999 }],
-    },
-  });
-
-  const r = await h.tools.spawn({ task: "不能信任坏 JSON", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "text");
-  assert.match(r.text, /无法验证/);
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0);
-});
-
-test("旧 asd 没有样式快照能力时给出升级提示且绝不探测输入框", async () => {
-  const placeholder = "Implement {feature}";
-  const screen = `HISTORY\n› ${placeholder}\n\n  gpt-5.6-sol · Context 0% used`;
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: { screen, cursor: { row: 1, col: 2 }, cols: 181 },
-    stylesUnsupported: true,
-  });
-
-  const r = await h.tools.spawn({ task: "需要新 asd", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.match(r.text, /升级 asd/);
-  assert.equal(deliveries(h).length, 0);
-  assert.equal(enterKeys(h).length, 0, "不支持样式时不能用 Space/Backspace/Enter 猜测");
 });
 
 test("正常历史 prompt 上方仍有旧任务时，底部空 composer 仍可接新任务", async () => {
@@ -2374,173 +1862,6 @@ test("长任务仍在逐帧回显时不提交，等屏幕稳定后才按 Enter",
   const screen = await h.tools.peek({ session: "mem" });
   assert.match(screen.text, /WORKING/, "必须等完整回显稳定后，Enter 才会真正提交");
   assert.equal(deliveries(h).length, 1, "等待回显期间不能重发正文");
-});
-
-test("判空与 sendText 之间出现并发旧草稿时 proof 后缀不能授权 Enter", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    screenAfterText: (sentText) =>
-      `SCREEN:mem\n› OLD-DRAFT inserted concurrently:${sentText.replaceAll("\n", "\n  ")}`,
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1, "正文 ACK 后是未知态，不能自动重发");
-  assert.equal(enterKeys(h).length, 0, "非明确裁顶视图必须与完整 payload 精确相等");
-});
-
-test("判空与 sendText 之间并发输入 > 时，结构字符也必须当作草稿内容", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    screenAfterText: (sentText) =>
-      `SCREEN:mem\n› >${sentText.replaceAll("\n", "\n  ")}`,
-  });
-
-  const r = await h.tools.spawn({ task: "执行新任务", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1, "sendText ACK 后不能自动重发正文");
-  assert.equal(enterKeys(h).length, 0, "prompt 已结构化剔除，composer 里额外的 > 不能再当噪声删掉");
-});
-
-test("判空与 sendText 之间并发插入真实空格时不能被布局归一化吞掉", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    screenAfterText: (sentText) =>
-      `SCREEN:mem\n› ${sentText.replace("检查提交证据", "检查 提交证据").replaceAll("\n", "\n  ")}`,
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交证据", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(enterKeys(h).length, 0, "用户正文里的空格不是 TUI 布局，不能授权 Enter");
-});
-
-test("判空与 sendText 之间并发插入短行换行时不能冒充终端软换行", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    screenAfterText: (sentText) =>
-      `SCREEN:mem\n› ${sentText.replace("检查提交证据", "检查\n  提交证据").replaceAll("\n\n", "\n  \n  ")}`,
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交证据", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(enterKeys(h).length, 0, "未占满终端的短行断开是用户换行，不是软换行");
-});
-
-test("Codex 裁顶没有隐藏行计数时只见尾部 proof 仍保守拒绝提交", async () => {
-  const task = Array.from({ length: 40 }, (_, i) => `UNIQUE-LINE-${i + 1}`).join("\n");
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    screenAfterText: (sentText) => `SCREEN:mem\n› ↑ 35 more\n  ${sentText.slice(-80)}`,
-  });
-
-  const r = await h.tools.spawn({ task, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1);
-  assert.equal(enterKeys(h).length, 0, "没有明确裁顶结构时 proof 后缀不足以排除并发旧草稿");
-});
-
-test("pi 长任务裁顶后只有尾部证据时保守拒绝提交", async () => {
-  const frame = "─".repeat(80);
-  const task = Array.from({ length: 30 }, (_, i) => `PI-LINE-${i + 1}`).join("\n");
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-    snapshotAfterText: (sentText) => {
-      const visible = sentText.split("\n").slice(-2);
-      return {
-        screen: `HISTORY\n${"─── ↑ 29 more ".padEnd(80, "─")}\n${visible.join("\n")}\n${frame}\nstatus`,
-        cursor: { row: 3, col: visible.at(-1)!.length },
-        cols: 80,
-      };
-    },
-  });
-
-  const r = await h.tools.spawn({ task, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1);
-  assert.equal(enterKeys(h).length, 0, "被裁掉的首部无法做精确全文校验，不能授权 Enter");
-});
-
-test("pi 裁顶时旧草稿与 payload 首行合并且隐藏行数不变，仍不能按 Enter", async () => {
-  const frame = "─".repeat(80);
-  const task = Array.from({ length: 30 }, (_, i) => `PI-LINE-${i + 1}`).join("\n");
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-    snapshotAfterText: (sentText) => {
-      const visible = sentText.split("\n").slice(-2);
-      return {
-        // OLD: 和 payload 首行共用一个终端行；↑ 29 more 仍然完全对得上。
-        // 可见尾部与 proof 也都没变，所以裁顶视图根本不足以排除这个竞态。
-        screen: `HISTORY\n${"─── ↑ 29 more ".padEnd(80, "─")}\n${visible.join("\n")}\n${frame}\nstatus`,
-        cursor: { row: 3, col: visible.at(-1)!.length },
-        cols: 80,
-      };
-    },
-  });
-
-  const r = await h.tools.spawn({ task, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1, "正文仍只能 --text 一次");
-  assert.equal(enterKeys(h).length, 0, "裁顶后不能凭尾部 proof 和隐藏行数猜测全文");
-});
-
-test("pi 裁顶隐藏行数多出一行时同样不能按 Enter", async () => {
-  const frame = "─".repeat(80);
-  const task = Array.from({ length: 30 }, (_, i) => `PI-LINE-${i + 1}`).join("\n");
-  const h = harness({
-    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    snapshotBeforeText: {
-      screen: `HISTORY\n${frame}\n\n${frame}\nstatus`,
-      cursor: { row: 2, col: 0 },
-      cols: 80,
-    },
-    snapshotAfterText: (sentText) => {
-      const visible = sentText.split("\n").slice(-2);
-      return {
-        // payload 共 31 行、当前可见 2 行，正常应为 ↑ 29 more；30 说明还藏着一行。
-        screen: `HISTORY\n${"─── ↑ 30 more ".padEnd(80, "─")}\n${visible.join("\n")}\n${frame}\nstatus`,
-        cursor: { row: 3, col: visible.at(-1)!.length },
-        cols: 80,
-      };
-    },
-  });
-
-  const r = await h.tools.spawn({ task, session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(deliveries(h).length, 1);
-  assert.equal(enterKeys(h).length, 0, "隐藏行数是否对得上都不足以授权裁顶 composer 提交");
 });
 
 test("合法多行任务里的 Markdown 引用符不能被误认成新的 composer 起点", async () => {
@@ -2621,22 +1942,6 @@ test("不同 prompt 字形的当前后缀也不能与历史前缀拼接", async 
   assert.equal(enterKeys(h).length, 0, "第 0 列的另一个 prompt 是当前 composer，不是正文续行");
 });
 
-test("第一次 Enter 被当成粘贴换行时，稳定后补一次 Enter 并真正提交", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    enterBehavior: "newline-once",
-  });
-
-  const r = await h.tools.spawn({ task: "检查整个仓库并汇报", session: "mem", watch: false });
-  assert.equal(r.isError, undefined, r.text);
-  const screen = await h.tools.peek({ session: "mem" });
-  assert.match(screen.text, /WORKING/, "补发的 Enter 应把仍在输入框里的任务提交出去");
-  assert.equal(enterKeys(h).length, 2, "只允许补一次 Enter");
-  assert.equal(deliveries(h).length, 1, "补发只补 Enter，不能重发正文");
-});
-
 test("正常提交只按一次 Enter，不走补发路径", async () => {
   const h = harness({
     live: [info("mem", { command: "codex", idle_ms: 60_000 })],
@@ -2704,130 +2009,6 @@ test("第一颗 Enter 被 TUI 完全吞掉时，保留 nav 权后可显式提交
   assert.match(screen.text, /WORKING/, "显式 Enter 应触发已经在 composer 里的原任务");
 });
 
-test("指名投递第一颗 Enter 无效时仍保留监视和 nav 恢复权", async () => {
-  const h = harness({
-    live: [info("asd", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("asd", "/root/workspace/master/asd")],
-    enterBehavior: "ignored",
-  });
-
-  const spawned = await h.tools.spawn({ task: "commit and push", session: "asd" });
-
-  assert.equal(spawned.isError, true, "第一颗 Enter 未确认时不能谎报成功");
-  assert.equal(spawned.details?.phase, "submit");
-  assert.equal(spawned.details?.pendingComposer, true, "要标出仍能识别本次 proof 的 composer");
-  assert.equal(deliveries(h).length, 1, "失败恢复也不能重复发送正文");
-  assert.equal(enterKeys(h).length, 1, "自动路径不能猜测第一颗已被吞掉");
-  assert.equal(h.registry.get("asd")?.createdByUs, false, "已修改过的外部 session 必须留在台账");
-  assert.equal(h.registry.get("asd")?.task, "commit and push");
-  assert.equal(h.watchers.isWatching("asd"), true, "失败画面也要由 watcher 汇报");
-
-  const steered = await h.tools.steer({ session: "asd", message: "不要改动其他文件" });
-  assert.equal(steered.isError, true);
-  assert.doesNotMatch(steered.text, /不在 pi-asd 监视列表/, "steer 不能再因台账丢失而拒绝");
-  assert.match(steered.text, /已有未提交内容/);
-
-  const navigated = await h.tools.nav({ session: "asd", keys: ["Enter"] });
-  assert.equal(navigated.isError, undefined, navigated.text);
-  assert.equal(enterKeys(h).length, 2, "显式 nav 应能对原正文补 Enter");
-  assert.equal(deliveries(h).length, 1, "nav 只能送按键，不能重发正文");
-  h.watchers.stopAll();
-});
-
-test("首次 Enter 后 composer 被外部改成 X-payload 时，proof 仍在不能冒充已提交", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "mutated",
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交确认", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.match(r.text, /proof 仍在 composer/);
-  assert.equal(r.details?.pendingComposer, false, "变异正文不能标成可恢复的原 composer");
-  assert.doesNotMatch(r.text, /asd_nav/, "变异正文不能引导调用方直接提交");
-  assert.equal(deliveries(h).length, 1, "正文只能发送一次");
-  assert.equal(enterKeys(h).length, 1, "composer 已变异，不能补第二颗 Enter");
-});
-
-test("首次 Enter 后外部清空 composer 时不能把 proof 消失当作提交成功", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "cleared",
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交确认", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.match(r.text, /可能已提交，也可能被外部输入清空/);
-  assert.equal(r.details?.pendingComposer, false, "proof 已不在 composer，不能建议直接补 Enter");
-  assert.equal(enterKeys(h).length, 1, "清空后的空 composer 绝不能收到第二颗 Enter");
-});
-
-test("首次 Enter 后外部清空并切换 prompt 时也不能走整屏变化回退", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "cleared-prompt",
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交确认", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.match(r.text, /可能已提交，也可能被外部输入清空/);
-  assert.equal(r.details?.pendingComposer, false);
-  assert.equal(enterKeys(h).length, 1, "结构未知且 proof 消失仍不能补键或报成功");
-});
-
-test("首次 Enter 后正文空格被改写时不能标成可恢复的原 composer", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "whitespace-mutated",
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交确认", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(r.details?.pendingComposer, false, "真实空格变化不能被当成 exact payload");
-  assert.equal(enterKeys(h).length, 1, "变异正文不能自动补第二颗 Enter");
-});
-
-test("首次 Enter 插入换行时并发写入结构字符也不能触发自动补键", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "newline-structural-mutation",
-  });
-
-  const r = await h.tools.spawn({ task: "检查提交确认", session: "mem", watch: false });
-
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(r.details?.pendingComposer, false);
-  assert.equal(enterKeys(h).length, 1, "`>` 是真实正文变异，不能被噪声规则删掉后补 Enter");
-});
-
-test("首次 Enter 后 prompt 换代且变成 X-payload 时，unknown 也必须先查可见 proof", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    enterBehavior: "mutated-prompt",
-  });
-
-  const r = await h.tools.spawn({ task: "检查 unknown 回退", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.match(r.text, /proof 仍在 composer/);
-  assert.equal(deliveries(h).length, 1);
-  assert.equal(enterKeys(h).length, 1, "结构换代不能让仍可见的 proof 绕过 mismatch");
-});
-
 test("任务移到历史区且底部 composer 已空时确认已提交，不补第二颗 Enter", async () => {
   const h = harness({
     live: [info("mem", { command: "codex", idle_ms: 60_000 })],
@@ -2838,21 +2019,6 @@ test("任务移到历史区且底部 composer 已空时确认已提交，不补�
   const r = await h.tools.spawn({ task: "任务文字会进入历史区", session: "mem", watch: false });
   assert.equal(r.isError, undefined, r.text);
   assert.equal(enterKeys(h).length, 1, "唯一 proof 已离开 composer 就是提交证据，不能误补 Enter");
-  assert.equal(deliveries(h).length, 1);
-});
-
-test("第一颗 Enter 后任务进入带提示符历史且底部 composer 为空时不能补 Enter", async () => {
-  const h = harness({
-    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
-    cards: [card("mem", "/w/mem")],
-    screenPrefix: "› ",
-    enterBehavior: "history-prompt",
-  });
-
-  const r = await h.tools.spawn({ task: "任务已经进入历史区", session: "mem", watch: false });
-  assert.equal(r.isError, true);
-  assert.equal(r.details?.phase, "submit");
-  assert.equal(enterKeys(h).length, 1, "底部 composer 为空说明任务不在那里，绝不能补第二颗 Enter");
   assert.equal(deliveries(h).length, 1);
 });
 
@@ -2869,31 +2035,6 @@ test("历史区已有相同任务时仍按唯一 proof 锚定当前 composer 的
   assert.equal(r.isError, undefined, r.text);
   assert.equal(enterKeys(h).length, 1, "底部 composer 已空，不能锚定旧历史后误补 Enter");
   assert.equal(deliveries(h).length, 1);
-});
-
-test("两次 Enter 都没提交时标记 submit 失败，不能把同一任务自动改派到新 session", async () => {
-  const h = harness({
-    live: [info("pi-a", { command: "pi", idle_ms: 60_000 })],
-    screenPrefix: "› ",
-    enterBehavior: "newline-always",
-  });
-  h.registry.add({
-    session: "pi-a",
-    task: "旧任务",
-    cwd: "/w",
-    agent: "pi",
-    createdAt: 0,
-    createdByUs: true,
-  });
-
-  const r = await h.tools.spawn({ task: "新任务", agent: "pi", watch: false });
-  assert.equal(r.isError, true, "提交没确认时不能转去新建并谎报成功");
-  assert.equal(r.details?.phase, "submit");
-  assert.match(r.text, /文本已输入.*未确认提交/);
-  assert.equal(subcommands(h).includes("new"), false, "文本可能仍在旧输入框，不能改派新 session");
-  assert.equal(deliveries(h).length, 1, "不能重发正文");
-  assert.equal(enterKeys(h).length, 2, "最多补一次 Enter");
-  assert.ok(h.registry.get("pi-a") !== undefined, "未确认提交不能把仍存活的 agent 从台账删掉");
 });
 
 test("自己新建的 send 型 session 提交未确认时保留 kill 和 nav 权", async () => {
@@ -2917,6 +2058,27 @@ test("自己新建的 send 型 session 提交未确认时保留 kill 和 nav 权
   const killed = await h.tools.kill({ session: session! });
   assert.equal(killed.isError, undefined, killed.text);
   assert.equal(h.registry.get(session!), undefined);
+  h.watchers.stopAll();
+});
+
+/**
+ * 自己刚 new 出来的 session 更没有留在台账外的理由：`canKill` 第一句就要求
+ * 台账里有记录，漏登记等于造出一个连 `asd_kill` 都关不掉的孤儿。
+ */
+test("自己新建的 send 型 session 只拿到 ACK、零回显时仍保留 kill 和 nav 权", async () => {
+  const h = harness({ swallowText: true });
+
+  const r = await h.tools.spawn({ task: "检查新目录", agent: "claude", reuse: false });
+
+  assert.equal(r.isError, true);
+  assert.equal(r.details?.phase, "submit");
+  const [session] = h.registry.names();
+  assert.equal(session, "pi-agent1");
+  assert.equal(h.registry.get(session!)?.createdByUs, true, "自己 new 的 session 仍归自己管理");
+  assert.equal(enterKeys(h).length, 0, "校验没过就绝不能按回车");
+
+  const killed = await h.tools.kill({ session: session! });
+  assert.equal(killed.isError, undefined, killed.text);
   h.watchers.stopAll();
 });
 
@@ -3042,30 +2204,6 @@ test("历史重绘露出带提示符的同任务记录时仍只认最底部空 c
   assert.equal(r.details?.phase, "submit");
   assert.equal(enterKeys(h).length, 0, "最底部 composer 为空，不能继续向上命中历史提示符");
   assert.equal(deliveries(h).length, 1);
-});
-
-test("steer 补发 Enter 时正文始终只用 --text 发送一次", async () => {
-  const h = harness({
-    live: [info("pi-a", { command: "pi", idle_ms: 60_000 })],
-    screenPrefix: "› ",
-    enterBehavior: "newline-once",
-  });
-  h.registry.add({
-    session: "pi-a",
-    task: "旧任务",
-    cwd: "/w",
-    agent: "pi",
-    createdAt: 0,
-    createdByUs: true,
-  });
-
-  const r = await h.tools.steer({ session: "pi-a", message: "换个思路继续" });
-  assert.equal(r.isError, undefined, r.text);
-  const screen = await h.tools.peek({ session: "pi-a" });
-  assert.match(screen.text, /WORKING/);
-  assert.equal(deliveries(h).length, 1, "补发路径不能再送一次正文");
-  assert.equal(enterKeys(h).length, 2, "只补一颗 Enter");
-  h.watchers.stopAll();
 });
 
 test("steer 没投进去时报错，但**不清台账** —— agent 还活着", async () => {
@@ -3777,4 +2915,123 @@ test("rename 拒绝监视列表外的名字和空新名", async () => {
   const b = await h.tools.rename({ session: "pi-nvr", newName: "   " });
   assert.equal(b.isError, true);
   assert.match(b.text, /不能为空/);
+});
+
+// ── 投递校验降级：不再判空 composer，只认全屏 proof ────────────────────
+//
+// 用户决定（2026-08-19）：发送前的"输入框必须为空"判定拿掉。理由是它把结构解析
+// 失败一律当成"有脏内容"，实测被 pi 的 DynamicBorder（changelog 块、Update
+// Available 框等七处成对整宽 `─`）打死，形成只能人工 attach 才能解开的死锁；
+// 而真正送不达的情况应该去查 asd，而不是在这一层堆防御。
+//
+// 保留的只有两条：发送前的模态框判定（回车会替用户答"2. No, exit"），
+// 以及"没看到 proof 就不按回车"。
+
+test("pi 屏幕上多出整宽横线时照样投递 —— 不再因为认不出输入框而拒绝", async () => {
+  // 今天 ssh 那一屏：changelog 块的下边框 + 输入框上下框 = 三条整宽 `─`
+  const rule = "─".repeat(40);
+  const h = harness({
+    live: [info("mem", { command: "pi", idle_ms: 60_000 })],
+    cards: [card("mem", "/w/mem")],
+    snapshotBeforeText: {
+      screen: `changelog 正文\n${rule}\n ✅ Obsidian vault connected\n${rule}\n\n${rule}\n~/w`,
+      cursor: { row: 4, col: 0 },
+      cols: 40,
+    },
+  });
+
+  const r = await h.tools.spawn({ task: "抓今日天气", session: "mem", watch: false });
+
+  assert.equal(r.isError, undefined, r.text);
+  assert.equal(deliveries(h).length, 1, "正文要送出去");
+  assert.equal(enterKeys(h).length, 1, "看到 proof 就该按回车");
+});
+
+test("composer 里有旧草稿时不再拒绝投递", async () => {
+  const h = harness({
+    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
+    cards: [card("mem", "/w/mem")],
+    screenPrefix: "› OLD-DRAFT:",
+  });
+
+  const r = await h.tools.spawn({ task: "查一下新闻", session: "mem", watch: false });
+
+  assert.equal(r.isError, undefined, r.text);
+  assert.equal(deliveries(h).length, 1);
+  assert.equal(enterKeys(h).length, 1);
+});
+
+test("payload 高过可视区时也能确认 —— 只要求尾部 proof 可见", async () => {
+  // 旧实现要求整段 payload 逐字符可见，长任务必然 5s 超时（旧不变量 6 的已知边界）。
+  // 降级之后只找那一行 proof，长正文因此不再必然失败。
+  const h = harness({
+    live: [info("mem", { command: "codex", idle_ms: 60_000 })],
+    cards: [card("mem", "/w/mem")],
+    screenAfterText: (text) => `SCREEN:mem\n${text.split("\n").slice(-2).join("\n")}`,
+  });
+
+  const r = await h.tools.spawn({
+    task: Array.from({ length: 50 }, (_, i) => `第 ${i} 行任务正文`).join("\n"),
+    session: "mem",
+    watch: false,
+  });
+
+  assert.equal(r.isError, undefined, r.text);
+  assert.equal(enterKeys(h).length, 1);
+});
+
+// 降级之后仍然守着的三条：绝不重发正文、绝不自动补第二颗 Enter、失败也要留在台账。
+// 前两条是投递本身的安全边界，第三条是 AGENTS.md 不变量 6 那条防死锁规则。
+
+test("回车后屏幕不动时报 submit 未确认：不补第二颗、不重发正文、不改派新 session", async () => {
+  const h = harness({
+    live: [info("pi-a", { command: "pi", idle_ms: 60_000 })],
+    screenPrefix: "› ",
+    enterBehavior: "ignored",
+  });
+  h.registry.add({
+    session: "pi-a",
+    task: "旧任务",
+    cwd: "/w",
+    agent: "pi",
+    createdAt: 0,
+    createdByUs: true,
+  });
+
+  const r = await h.tools.spawn({ task: "新任务", agent: "pi", watch: false });
+
+  assert.equal(r.isError, true, "提交没确认时不能谎报成功");
+  assert.equal(r.details?.phase, "submit");
+  assert.equal(subcommands(h).includes("new"), false, "正文可能仍在旧输入框，不能改派新 session");
+  assert.equal(deliveries(h).length, 1, "任何失败路径都绝不重发正文");
+  assert.equal(enterKeys(h).length, 1, "没有 key-consumed ACK，不许自动补第二颗");
+  assert.ok(h.registry.get("pi-a") !== undefined, "未确认提交不能把仍存活的 agent 从台账删掉");
+});
+
+test("指名投递回车没生效时仍保留台账、watcher 和 nav 恢复权", async () => {
+  const h = harness({
+    live: [info("asd", { command: "codex", idle_ms: 60_000 })],
+    cards: [card("asd", "/root/workspace/master/asd")],
+    enterBehavior: "ignored",
+  });
+
+  const spawned = await h.tools.spawn({ task: "commit and push", session: "asd" });
+
+  assert.equal(spawned.isError, true);
+  assert.equal(spawned.details?.phase, "submit");
+  assert.equal(spawned.details?.pendingComposer, true, "proof 还在屏幕上，要提示可以先 peek 再决定补键");
+  assert.equal(deliveries(h).length, 1);
+  assert.equal(enterKeys(h).length, 1);
+  assert.equal(
+    h.registry.get("asd")?.createdByUs,
+    false,
+    "已经改过的外部 session 必须留在台账，否则 steer/nav 一起拒绝就是死锁",
+  );
+  assert.equal(h.watchers.isWatching("asd"), true, "失败画面也要由 watcher 汇报");
+
+  const navigated = await h.tools.nav({ session: "asd", keys: ["Enter"] });
+  assert.equal(navigated.isError, undefined, navigated.text);
+  assert.equal(enterKeys(h).length, 2, "显式 nav 可以对原正文补一颗 Enter");
+  assert.equal(deliveries(h).length, 1, "nav 只送按键，不重发正文");
+  h.watchers.stopAll();
 });

@@ -6,6 +6,8 @@ import { formatDuration, WatcherPool } from "../extensions/asd/watcher.ts";
 interface Harness {
   pool: WatcherPool;
   notes: string[];
+  /** 每条通知随行的 session 名，和 `notes` 同序。外部通道靠它路由结果。 */
+  noteSessions: (string | undefined)[];
   /** 放行某个 session 的 follow，交出结果。仅在 `instantFollow` 未设置时有用。 */
   settle(session: string, outcome: FollowOutcome): void;
   /** 放行某个 session 悬着的 peek，交出屏幕内容。仅在 `pausePeek: true` 时有用。 */
@@ -49,6 +51,7 @@ function harness(
   const followCalls: string[] = [];
   const peekCalls: string[] = [];
   const notes: string[] = [];
+  const noteSessions: (string | undefined)[] = [];
   const goneCalls: string[] = [];
   const clock = { t: 0 };
 
@@ -99,7 +102,10 @@ function harness(
 
   const pool = new WatcherPool({
     asd,
-    notify: (t) => notes.push(t),
+    notify: (t, session) => {
+      notes.push(t);
+      noteSessions.push(session);
+    },
     timeout: "30m",
     now: () => clock.t,
     earlyRetryDelayMs: o.earlyRetryDelayMs ?? 0,
@@ -112,6 +118,7 @@ function harness(
   return {
     pool,
     notes,
+    noteSessions,
     followCalls,
     peekCalls,
     goneCalls,
@@ -626,6 +633,7 @@ function confirmHarness(o: {
 }) {
   const next = screenSeq(o.screens);
   const notes: string[] = [];
+  const noteSessions: (string | undefined)[] = [];
   const followCalls: string[] = [];
   let peekCalls = 0;
   const asd = {
@@ -670,7 +678,10 @@ function confirmHarness(o: {
   } satisfies Asd;
   const pool = new WatcherPool({
     asd,
-    notify: (t) => notes.push(t),
+    notify: (t, session) => {
+      notes.push(t);
+      noteSessions.push(session);
+    },
     timeout: "30m",
     now: () => 0,
     earlyRetryDelayMs: 0,
@@ -680,6 +691,7 @@ function confirmHarness(o: {
   return {
     pool,
     notes,
+    noteSessions,
     followCalls,
     get peekCalls() {
       return peekCalls;
@@ -811,4 +823,70 @@ test("连续确认通过但 final peek 还悬着时被 stop：不通知、也不
   assert.deepEqual(h.notes, []);
   assert.equal(h.followCalls.length, 1, "stop 后不能再重挂下一代");
   assert.equal(h.pool.isWatching("pi-a"), false);
+});
+
+// --- 每条通知都要报出是哪个 session ---
+//
+// watcher 的推送是「自主回合」：它不是任何人发的消息的回复，所以像 pi-feishu
+// 这样的外部通道拿不到「该发回哪个对话」的线索，只能退回默认收件方 —— 实测就是
+// 群里派的活、结果掉进私聊。session 名是它唯一能回查派活来源的钥匙，所以每一条
+// 通知都得带上，一条都不能漏（漏掉的那一条就是掉进默认收件方的那一条）。
+
+test("停下通知报出 session 名", async () => {
+  const h = harness();
+  h.pool.watch("pi-a");
+  h.settle("pi-a", { kind: "settled", text: "" });
+  await h.pool.idle();
+
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
+});
+
+test("session 已结束的通知也报出 session 名", async () => {
+  const h = harness();
+  h.pool.watch("pi-a");
+  h.settle("pi-a", { kind: "gone" });
+  await h.pool.idle();
+
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
+});
+
+test("超时通知也报出 session 名", async () => {
+  const h = harness();
+  h.pool.watch("pi-a");
+  h.settle("pi-a", { kind: "timeout", text: "" });
+  await h.pool.idle();
+
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
+});
+
+test("等决策的通知也报出 session 名 —— 这条最需要发对地方", async () => {
+  const dialog = " ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm · Esc to cancel";
+  const h = harness({ peek: dialog });
+  h.pool.watch("pi-a");
+  h.settle("pi-a", { kind: "settled", text: "" });
+  await h.pool.idle();
+
+  assert.match(h.notes[0]!, /需要用户决策/);
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
+});
+
+test("watcher 出错的通知也报出 session 名", async () => {
+  const h = harness({ pausePeek: true });
+  h.pool.watch("pi-a");
+  h.settle("pi-a", { kind: "settled", text: "" });
+  await waitFor(() => h.peekCalls.length === 1);
+  h.rejectPeek("pi-a", new Error("asd 没了"));
+  await h.pool.idle();
+
+  assert.match(h.notes[0]!, /出错/);
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
+});
+
+test("复核不通过、未确认停下的通知也报出 session 名", async () => {
+  const h = confirmHarness({ screens: Array.from({ length: 100 }, (_, i) => `帧${i}`) });
+  h.pool.watch("pi-a");
+  await h.pool.idle();
+
+  assert.match(h.notes[0]!, /未确认停下/);
+  assert.deepEqual(h.noteSessions, ["pi-a"]);
 });

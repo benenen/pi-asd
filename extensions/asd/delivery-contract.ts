@@ -6,20 +6,22 @@ export const ECHO_POLL_MS = 100;
 export const ECHO_STABLE_MS = 250;
 /** 文本始终不出现或一直不稳定时放弃，不能无限卡住工具调用。 */
 export const ECHO_TIMEOUT_MS = 5_000;
-/** Enter 后布局变化保持这么久，才认为第一颗 Enter 只插入了换行。 */
-export const SUBMIT_STABLE_MS = 250;
+/** 按下 Enter 后等屏幕出现变化的上限；一直不动就报未确认，绝不自动补第二颗。 */
+export const SUBMIT_TIMEOUT_MS = 2_000;
 
 export type DeliveryPhase = "text" | "submit";
 type DeliveryFailure = { ok: false; phase: DeliveryPhase; reason: string };
 export type Delivery =
   | { ok: true }
-  | (DeliveryFailure & { gone: true; retainControl?: never; pendingComposer?: never })
-  | (DeliveryFailure & { gone?: never; retainControl?: never; pendingComposer?: never })
+  | (DeliveryFailure & { gone: true; pendingComposer?: never })
   | (DeliveryFailure & {
       gone?: never;
-      /** 已有屏幕证据表明我们修改过 session；失败后仍须保留输入控制权。 */
-      retainControl: true;
-      /** 唯一 proof 仍在原 composer，去掉 TUI 布局空白后的可见正文匹配本次 payload。 */
+      /**
+       * 回车后屏幕没动，但本次唯一 proof 仍在屏幕上 —— 正文大概率还躺在输入框里。
+       *
+       * 这不是"已进入 composer"的结构化证据（校验降级后不再解析输入框边界），
+       * 只是"proof 还看得见"，所以只能提示先 peek、由用户决定要不要补一颗 Enter。
+       */
       pendingComposer?: true;
     });
 

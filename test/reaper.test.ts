@@ -291,3 +291,42 @@ test("persistent 但不是自己创建的 —— 仍然不回收（两道判断�
   r.add({ session: "mem", task: "t", cwd: "/w", agent: "pi", createdAt: 0, createdByUs: false, persistent: true });
   assert.deepEqual(sessionsToReap(r, { live: [info("mem", 900_000)], idleKillMs: 120_000 }), []);
 });
+
+// --- 回收通知也要报出 session ---
+//
+// 和 watcher 的推送同理（见 WatcherDeps.notify）：这是一条自主回合的通知，
+// 外部通道只能靠 session 名回查「当初是谁派的这个活」。区别在于一轮可能回收多个，
+// 那时没有单一正确答案，宁可不报也不能随便挑一个 —— 挑错就是把消息发给不相干的人。
+
+test("只回收了一个时，通知报出是哪个 session", async () => {
+  const { asd } = fakeAsd({ live: [info("pi-a", 200_000)] });
+  const registry = ledger([{ session: "pi-a", createdByUs: true }]);
+  const seen: (string | undefined)[] = [];
+  const reaper = new Reaper({
+    asd,
+    registry,
+    idleKillMs: 120_000,
+    notify: (_t, session) => seen.push(session),
+  });
+
+  await reaper.sweep();
+  assert.deepEqual(seen, ["pi-a"]);
+});
+
+test("一轮回收了多个时不报 session —— 它们可能来自不同的派活来源", async () => {
+  const { asd } = fakeAsd({ live: [info("pi-a", 200_000), info("pi-b", 200_000)] });
+  const registry = ledger([
+    { session: "pi-a", createdByUs: true },
+    { session: "pi-b", createdByUs: true },
+  ]);
+  const seen: (string | undefined)[] = [];
+  const reaper = new Reaper({
+    asd,
+    registry,
+    idleKillMs: 120_000,
+    notify: (_t, session) => seen.push(session),
+  });
+
+  await reaper.sweep();
+  assert.deepEqual(seen, [undefined], "挑一个当代表就是把消息发给不相干的人");
+});

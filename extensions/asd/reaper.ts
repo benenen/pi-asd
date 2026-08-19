@@ -88,7 +88,8 @@ export interface ReaperDeps {
   /** 多久扫一次。默认取 `idleKillMs` 的 1/4，夹在 [5s, 60s]。 */
   sweepMs?: number;
   bossSession?: string;
-  notify: (text: string) => void;
+  /** 语义同 `WatcherDeps.notify`：第二个参数是这条通知说的是哪个 session。 */
+  notify: (text: string, session?: string) => void;
 }
 
 function defaultSweepMs(idleKillMs: number): number {
@@ -157,8 +158,12 @@ export class Reaper {
       killed.push(session);
     }
     if (killed.length > 0) {
+      // 只回收了一个时才报 session：外部通道拿它回查「当初是谁派的这个活」，
+      // 好把通知发回那个对话。一轮收掉多个时它们可能来自不同来源，挑一个当代表
+      // 就是把消息发给不相干的人 —— 那种情况宁可退回默认收件方。
       this.#deps.notify(
         `[pi-asd] 已回收空闲超过 ${formatMs(this.#deps.idleKillMs)} 的 agent：${killed.join(" / ")}。`,
+        killed.length === 1 ? killed[0] : undefined,
       );
     }
     return killed;

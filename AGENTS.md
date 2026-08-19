@@ -17,7 +17,7 @@ pi-asd 是 [pi](https://github.com/earendil-works/pi) 的扩展：把任务派�
 
 ```bash
 npm install
-npm test              # node:test，293 个用例，含一个对着真 asd 跑的 e2e
+npm test              # node:test，345 个用例，含一个对着真 asd 跑的 e2e
 npm run typecheck     # tsc --noEmit
 ```
 
@@ -75,6 +75,8 @@ index.ts        ← 唯一碰 pi 的文件。把 pi.exec 适配成 exec、pi.sen
   让测试传自己的一份假预设（e2e 用 `sh` 当探针），不用改模块级 `PRESETS` 污染别人。
 - **asd 的退出码 3 / 4 是有语义的状态，不是错误。** `cli.ts` 把它们翻译成返回值
   （`peek` → `null`、`send` → `false`、`follow` → `{kind:"gone"|"timeout"}`），不抛异常。
+- **每条 `notify` 都要报出它说的是哪个 session。** `notify(text, session?)` 的第二个参数
+  不是可有可无的装饰，见下面的不变量 14。
 
 ## 必须守住的不变量
 
@@ -202,87 +204,75 @@ agent 的 TUI 输入框普遍按"一大坨字节一次到达"判定粘贴，那�
 `deliveries()`（只数带 `--text` 的那条），拿 `subcommands().filter(c => c === "send")`
 数会翻倍。单测构造 `createAsd` 时传 `{ enterDelayMs: 0 }`，别真睡 300ms。
 
-### 6. 投递必须校验 —— `send` 返回 true 不代表对方收到了
+### 6. 投递要尽力确认，但**不再判断输入框是不是空的**
 
 `asd send` 退出码 0 的语义**只是"asd 把字节排进了这个 session 的队列"**。asd 0.1.9
 的 daemon（`crates/asd-daemon/src/conn.rs` 的 `Frame::SendInput`）拿到帧之后是
 `let _ = handle.tx.send(...)` —— 连排队结果都丢弃 —— 紧接着无条件回 `Ack`；真正写
-pty 在之后异步发生，失败只 `debug!` 一行。
+pty 在之后异步发生，失败只 `debug!` 一行。**所以 ACK 不等于送达**，这条没变。
 
-所以**任何往 session 里投任务的地方都要走 `deliver()`**。完整链路不是一次 peek：
+所以任何往 session 里投任务的地方都要走 `deliver()`，它做三件事：
 
-1. 先用 `peek --json` 保存发送前屏幕和光标，并确认当前 composer 为空，再 `sendText`；
-   发现旧草稿就不追加正文。判空必须覆盖**整个可编辑区**，不能只看 cursor 左边/上边：用户
-   把光标移到旧草稿开头或中间时，右边、下边仍是同一份草稿。注意 raw `screen` 会省略底部
-   空白行，cursor.row 仍按完整终端上报，解析时要按 rows 补齐。实测 Codex/Claude 的根
-   prompt 在第 0 列，正文里的 `>` / `›` / `❯` 会被编辑器缩进；footer 文案可以由用户输入，
-   只有它同时是屏幕最后一条非空行、前面有空分隔行时才算结构。Codex 的 ghost placeholder
-   文案会动态变化，**不许维护固定文案列表，也不许用 Space/Backspace 等输入按键探测**：纯文本
-   快照只能筛出「根 prompt、光标在单行文字起点」的候选，随后必须调用
-   `peek --json --styles`，要求前后 screen/cursor/尺寸完全一致，并且候选占用的每一个终端 cell
-   都落在 SGR faint 范围内，才按空 composer 处理。样式能力缺失、范围畸形、混合样式、模态框
-   或复核期间重绘都 fail closed，正文和按键一个也不送。样式 peek 会短暂 attach，但 asd 会在
-   Detach 后用普通 Peek 做一致性锚定；这条路径只用于上述窄候选，而且 session 已有 viewer 时
-   直接拒绝。当前 CLI-only 兼容实现用 0×0 observer 避免后台 session resize，但
-   `ListSessions → Attach` 仍不是 daemon 端原子操作：若有人恰好在这个毫秒级窗口 attach，可能
-   短暂拿到旧尺寸首屏；彻底消除要等 daemon 增加 attach-free style snapshot 并在可重启时升级。
-   pi 没有 prompt，输入区由
-   **恰好一对终端全宽的 Unicode
-   `─`** 包住（长输入上框可带 `↑ N more`）；ASCII/短横线不是边框，多出第三条全宽候选也
-   属于歧义，一律拒绝猜最近一条。发送前上框已是 `↑ N more` 就证明隐藏着旧草稿，
-   即使可见行为空也必须在 `sendText` 前拒绝。确认为空后保存这个结构锚点
-2. 正文尾部附一行随机 UUID 的 HTML comment 作为**本次投递唯一 proof**，仍然和正文一起只走
-   一次 `sendText`，不是第二次投递。循环 `peek --json`，必须同时看到「屏幕相对发送前发生
-   变化」和 proof 确实同时位于**当前 composer 的完整内容末尾与真实光标之前**，并且连续稳定至少 250ms，才允许
-   按第一颗 Enter；总共等 5s，超时就停。不能只数历史区里的任务特征，也不能要求全文始终
-   可见。正常视图剔除已识别的 prompt/外框后，只忽略 TUI 折行与 continuation 缩进产生的
-   空白，其它字符必须与**完整 payload 精确相等**。不能拿整屏噪声规则删除 composer 里的
-   `>` / `─` 等可输入字符，否则发送前判空和 `sendText` 之间有人并发
-   写入旧草稿。任何裁顶视图都要保守报 submit 未确认：Codex/Claude 没有隐藏行计数；pi 的
-   `↑ N more` 即使与 payload 行数完全对上，也排除不了 `OLD:` 在判空后与 payload 首行拼在同一终端行，
-   此时隐藏行数和可见尾部都不变。在 asd 能原子读取完整 composer 之前，不许拿 suffix 授权 Enter
-3. 保存提交前的稳定屏幕，按 Enter 后继续 peek。还能识别 composer 时，本次唯一 proof 已
-   离开 composer、并且仍在 composer 外的可见历史区，才是提交证据；proof 整个消失也可能是
-   外部 attach 用 Ctrl-U 清空，必须报未确认。「全文不再 exact」不等于「proof 已离开」：若外部 attach 改成
-   `X<payload>`，proof 还在当前 composer，必须当 mismatch 报 submit 未确认，不能报成功或补键。
-   composer 整个消失、结构已无法识别时，也要先在可见整屏查唯一 proof；prompt 从
-   `›` 换成 `❯` 不代表 turn 已启动，proof 还可见就仍当 mismatch，proof 消失也可能是外部
-   清空，必须报未确认，不能拿整屏变化兜底。proof 若仍在 composer，状态栏自己变化不能冒充提交；只有「proof
-   结束前的布局逐字符不动、结束后只增加空白」并稳定了一个窗口，才算 Enter 只在原 composer
-   末尾插了换行。整屏仍能搜到任务不够——任务可能已经移到历史区；屏幕原样不动也可能是
-   TUI 把第一颗 Enter 整颗吞掉，也可能只是按键仍在队列里，不能直接报成功或自动补键
-4. 补 Enter 前仍要用光标重新确认任务还在当前 composer，不能拿历史区的同任务文字当
-   凭据。只有第一颗 Enter 产生了「proof 前布局不动、之后只增加空白或光标下移」的明确
-   换行证据，才允许在无模态框、唯一 proof 仍在原 composer 时补一次；屏幕/光标完全不动
-   时不能自动补——daemon ACK 不能证明第一颗已被 TUI 消费，两颗延迟 Enter 可能连续落到
-   后续权限框。此时保留控制权并报 submit 未确认，由用户 peek 后决定是否显式 nav Enter。
-   任何路径都绝不重发正文
+1. 发送前 `peek --json`，**只判一件事：有没有模态框**。有就一个字节都不送 ——
+   回车会替用户回答那个框，claude 的工作目录信任框默认项是 "2. No, exit"
+2. 正文尾部附一行随机 UUID 的 HTML comment 作为**本次投递唯一 proof**，和正文一起
+   只走一次 `sendText`。然后循环 `peek --json`，直到这行 proof 出现在**屏幕上任意位置**
+   且屏幕连续稳定 250ms，才按 Enter；总共等 5s，超时就停手、不按回车
+3. 按下 Enter 后再 peek：屏幕动了就算提交，2s 内一动不动就报未确认
 
-两个不能改的细节：
+#### 为什么把"判空 composer"整个拿掉了（2026-08-19，用户决定）
 
-- **校验必须卡在"文本已送、回车未送"那个窗口里。** 回车会清空输入框，按下去之后
-  屏幕上有没有这段文本就再也分不出"没送到"和"送到了并且已提交"。
-- **校验不过就绝不按回车。** 此刻输入框里可能是别的东西（比如一个模态对话框），
-  那一下回车会去确认它 —— claude 的信任对话框默认项是 "2. No, exit"。
-- **补 Enter 前也必须确认没有模态框。** 第一颗 Enter 可能真的提交成功、随后弹出权限
-  对话框；这时第二颗 Enter 会替用户确认，必须停在原处让用户决定。
+这里曾经有一整套结构化解析：认出每种 agent 的输入框边界，发送前必须证明它是空的，
+回显要求整段 payload 在框内逐字符相等，提交要求 proof 恰好离开框。那套东西的失败
+方向是「拒绝发送」，而它认不出屏幕的情况远比预想的多。
 
-失败结果分 `phase: "text" | "submit"`。`text` 只用于发送前就被挡住，或 `sendText`
-明确返回 false，此时正文没进去，可以改走新建；但只有 session 确认真 gone 才能清台账，
-发送前卡模态框的 session 仍要保留 kill/nav 权限。`sendText` 一旦收到
-asd ACK，之后任何失败（包括 5s 内没看到回显）都属于 `submit` 未知态：ACK 只说明 daemon
-排过队，不能证明 PTY 最终没收到。此时必须保留已有台账并立即报错，**绝不能自动改派新
-session，也不能重发正文**，否则旧 session 稍后也开始执行时会把同一任务跑两遍。
+实测把 pi 这条路打死了：pi 用 `DynamicBorder` 画**终端整宽**的 `─`
+（`components/dynamic-border.ts:22`），而 changelog 块、"Update Available" 提示框等
+**七处**成对使用它。屏幕上因此经常不止两条整宽横线，输入框边界被判成歧义，投递直接
+失败。后果是死锁：投不进去 → session 进不了台账 → `asd_steer` / `asd_nav` 跟着一起
+拒绝 → 只能人工 `asd attach` 按键才解得开。而且报错文案说的是「输入框里已有未提交
+内容」，实际输入框是空的，boss 照着这句话去"清脏状态"，方向从一开始就错。
 
-这里还有一道防死锁规则：若屏幕证据已经证明正文进入过 composer（`retainControl`），即使
-最终仍报 submit 未确认，指名的外部 session 也要以 `createdByUs: false` 纳入台账，自己刚
-new 的则保留 `createdByUs: true`，并按 `watch` 设置 watcher。**这不是宣称任务已派出**；
-工具仍返回错误，只是不能把已被我们修改过的 session 留在台账外，否则 `asd_steer` /
-`asd_nav` 会一起拒绝，输入框里的正文又挡住下一次 spawn，形成只能绕过工具直写 PTY 的
-死锁。唯一 proof 仍在原 composer、可见正文只剔除可证明的 TUI 软换行与 continuation 缩进后精确匹配时返回
-`pendingComposer: true`；这不是字节级 exact，也不能证明上一颗 Enter 不在队列，所以只提示
-先 peek、由用户明确决定是否 nav Enter，不能自动补。正文已变异时绝不能给这条提示。仅有
-ACK、5s 内一次正文回显都没看到时仍不新增台账，因为 ACK 本身不是 PTY 写入证据。
+取舍：**送不达是 asd 那一层的问题，去查 asd，不在这里堆防御。**
+
+被接受的代价，动这块之前先认清楚：
+
+- composer 里原本有草稿时，新任务会**追加在它后面一起提交**，不再拦
+- 提交确认退化成「按下回车之后屏幕动了」。TUI 因为别的原因重绘也算数；分不出来
+  就是分不出来，**别再往上加启发式**
+
+换来的：长正文不再必然超时（只要求尾部那行 proof 可见，不再要求整段 payload 在
+可视区内逐字符相等），以及再也不会因为读不懂屏幕把一个 session 卡死。
+
+#### 仍然不许动的几条
+
+- **正文和 Enter 分两次发**（见不变量 5），一次都不许合成 `--text X --enter`
+- **任何失败路径都绝不重发正文**，也绝不自动改派到新 session —— 旧 session 稍后
+  也开始执行的话，同一个任务会跑两遍
+- **绝不自动补第二颗 Enter**。屏幕完全不动既可能是 Enter 被 TUI 吞了，也可能只是
+  还排在队列里没被消费；daemon 的 ACK 证明不了 TUI 已经消费掉它。两颗延迟 Enter
+  可能连续落到后续的权限框上。保留控制权，由用户 peek 后决定要不要显式 `asd_nav`
+- **`sendText` 一旦拿到 ACK，之后任何失败都算 `phase: "submit"` 未知态**，只有
+  session 确认真 gone 才能清台账
+
+失败结果仍分 `phase: "text" | "submit"`。`text` 只用于发送前就被模态框挡住，或
+`sendText` 明确返回 false，此时正文没进去。
+
+这里还有一道防死锁规则：**只要走到了 `phase: "submit"`（即 `sendText` 拿到过 ACK）
+且 session 没 gone，就必须纳入台账** —— 指名的外部 session 记 `createdByUs: false`，
+自己刚 new 的保留 `createdByUs: true`，并按 `watch` 设置 watcher。**这不是宣称任务
+已派出**；工具仍返回错误，只是不能把可能已被我们修改过的 session 留在台账外，否则
+`asd_steer` / `asd_nav` 会一起拒绝，形成只能绕过工具直写 PTY 的死锁。
+
+**判据是 phase，不是屏幕证据 —— 这一条是踩出来的。** 早先只在「看见过正文回显」时
+才登记，于是「正文确实进了 composer、但证据链拿不到」那一类全部漏网。ACK 之后正文
+是否落进 PTY **无法证伪**，所以失败方向必须朝"保留控制权"倒。自建 session 更没有
+例外余地：`canKill` 第一句就要求台账里有记录，漏登记直接造出关不掉的孤儿。
+
+回车后屏幕没动、而 proof 仍在屏幕上时返回 `pendingComposer: true`。它现在的含义只是
+「proof 还看得见，正文大概率还在输入框里」，**不是**结构化证据 —— 提示先 peek、由用户
+决定要不要 `asd_nav` 补一颗 Enter，不能自动补。
+
 
 ### 7. 启动期的模态 UI 要按 preset 过掉
 
@@ -437,6 +427,30 @@ agent」清单回答「这一轮 pi-asd 派了什么、watcher 挂没挂」；�
 
 改提示词时仍然**一次都不能出现 `asd_agents`**；提 `asd_list` 时必须和「查全部 session / 点名
 状态 peek 失败兜底」「两个入口共享每轮一次」「不是成败/等待信号」放在一起。有用例钉着这些边界。
+
+### 14. watcher / reaper 的每条通知都要报出 session，否则结果会发错人
+
+`notify(text, session?)` 的第二个参数是给外部通道（pi-feishu 那种）用的路由钥匙，
+**不是可有可无的装饰**。
+
+watcher 的推送是**自主回合**：它不是任何人发的消息的回复。pi 对
+`sendMessage(..., { triggerTurn: true })` 走的是 `sendCustomMessage` → `_runAgentPrompt`，
+**绕开 `prompt()`，因此根本不发 `before_agent_start`** —— 而那正是 pi-feishu「按 prompt
+原文认领这一轮来自哪个对话」的唯一钥匙。认领落空，出站就退回默认收件方。实测症状：
+在飞书群里 @ 派出去的活，一分五十一秒后结果掉进了操作员的私聊。
+
+`index.ts` 把它放进 `pi.sendMessage` 的 `details.session`。**放 details 不放正文**：
+正文是给模型读的、措辞随时会改，拿一句中文当协议，改一次措辞对面就静默失灵。
+
+两条规矩：
+
+- **每条通知都要带，一条都不能漏** —— 漏掉的那条就是掉进默认收件方的那条。settle /
+  gone / timeout / 等决策 / watcher 出错 / 复核未确认，六条路径都有用例钉着。
+- **拿不准是哪个 session 就不报**，别挑一个当代表。`Reaper` 一轮收掉多个时它们可能来自
+  不同来源，随便挑一个就是把消息发给不相干的人 —— 那种情况宁可退回默认收件方。
+
+这一层只报事实，**不认识 chatId 之类的概念**：怎么用是接线层和外部通道的事
+（对接细节见 pi-feishu 的 `agent-origin.ts`）。
 
 ## 配置
 
